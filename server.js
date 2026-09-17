@@ -1,4 +1,53 @@
 // ═══════════════════════════════════════════════════════════
+//  Jarvis Trading Server — v1.3 (September 17, 2026)
+//
+//  v1.3 — FIX #10 (SOURCE): THE FLIP-WRITE-RACE ITSELF.
+//
+//    This is the bug the Apps Script side (v4.6/v4.7/v4.8) has been
+//    patching the SYMPTOMS of. resolvePosition_() and
+//    priorPositionDir_() both had to learn to detect and skip past a
+//    flip's new entry landing BEFORE its own exit row, because nothing
+//    ever stopped that from happening. v4.8 added LockService on the
+//    Apps Script side, which stops two writes from CORRUPTING each
+//    other, but a lock only serializes — it says nothing about ORDER.
+//    Whichever request happens to acquire the lock first still wins,
+//    and this server never controlled that.
+//
+//    Root cause: TradingView fires a flip as two separate alerts (the
+//    exit, then the new entry) seconds or less apart, and V9/V10 fire
+//    on the same ticker within seconds of each other on every signal.
+//    Each alert arrives as its own POST /webhook request, and each
+//    request's logToSheet() call is an independent https round trip to
+//    Google. Two in-flight requests race: if the second request's
+//    Google call happens to come back faster than the first's (normal
+//    network jitter, or the first hitting a slow response), its row
+//    lands in the sheet FIRST even though it fired SECOND. Nothing
+//    here ever enforced "write in the order alerts arrived."
+//
+//    FIX: queueSheetWrite() wraps every Sheet1-relevant call to
+//    logToSheet() (main alert, SKIP, the `test` command) in a chained
+//    promise queue. Each call only starts once every call queued
+//    ahead of it has finished, so writes reach Apps Script strictly in
+//    the order this server received the requests for them — matching
+//    the order TradingView fired them in. Combined with v4.8's lock
+//    (which stops concurrent writes from corrupting each other), this
+//    closes the gap end to end: v4.8 makes writes safe, v1.3 makes
+//    them land in the right order. Telegram sends are NOT queued —
+//    there's no ordering requirement there, only for what lands in
+//    Sheet1. The Slippage- and Prices-tab writes (handleTelegramReply,
+//    handlePriceCommand) are one-at-a-time by nature (a human replying
+//    to one alert, or typing one price command) and don't carry the
+//    same race, so they're left on the unqueued logToSheet() as before.
+//
+//    CAVEAT, stated plainly: this queue guarantees writes leave this
+//    server in arrival order. It cannot guarantee TradingView's two
+//    webhook POSTs arrive at this server in the same order they fired
+//    in — that's one network hop upstream of anything this code can
+//    control. What it removes is the race this server was ADDING on
+//    top of that hop, which is the part that was actually provable
+//    (V9/V10 fire seconds apart, every time, and the corruption showed
+//    up exactly where that pattern says it should).
+// ═══════════════════════════════════════════════════════════
 //  Jarvis Trading Server — v1.2 (August 4, 2026)
 //
 //  v1.2 — FIX #3: THE SLIPPAGE CONFIRMATION NO LONGER LIES EITHER.
@@ -278,6 +327,22 @@ function logToSheet(params) {
     });
     req.end();
   });
+}
+
+// ── Serialized Sheet1 write queue (v1.3) ──────────────────
+// See the FIX #10 header note. Every call to queueSheetWrite() is
+// chained onto this promise so it cannot start until every call queued
+// ahead of it — in the order they were made — has finished. That turns
+// "whichever Google round trip finishes first wins" into "writes land
+// in the order the alerts arrived here."
+let sheetWriteQueue = Promise.resolve();
+function queueSheetWrite(params) {
+  const result = sheetWriteQueue.then(() => logToSheet(params));
+  // Keep the chain alive even if this write fails — logToSheet already
+  // resolves (never rejects) on failure, but guard it anyway so one bad
+  // link can never wedge every write queued behind it.
+  sheetWriteQueue = result.catch(() => {});
+  return result;
 }
 
 // ── Did the sheet actually take the row? (v1.1) ────────────
@@ -565,7 +630,7 @@ async function handlePriceCommand(update) {
 const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/') {
     res.writeHead(200);
-    res.end('🌽🫘🐄📈 Jarvis Trading Server v1.2 — Online (verified sheet writes)');
+    res.end('🌽🫘🐄📈 Jarvis Trading Server v1.3 — Online (verified, queued sheet writes)');
     return;
   }
 
@@ -598,7 +663,7 @@ const server = http.createServer((req, res) => {
         // SKIP — composite filter suppressed an entry (SP500 V2 dead zone).
         // Logged for the dashboard skip counter, no Telegram ping.
         } else if (sigUpper === 'SKIP') {
-          const skipReply = await logToSheet({
+          const skipReply = await queueSheetWrite({
             ticker:  data.ticker  || '',
             signal:  data.signal  || '',
             price:   data.price   || '',
@@ -620,7 +685,7 @@ const server = http.createServer((req, res) => {
 
           const [messageId, sheetReply] = await Promise.all([
             sendTelegram(telegramMsg),
-            logToSheet({
+            queueSheetWrite({
               ticker:  data.ticker  || '',
               signal:  data.signal  || '',
               price:   data.price   || '',
@@ -683,7 +748,7 @@ const server = http.createServer((req, res) => {
         const incomingText = (update.message && update.message.text || '').trim().toLowerCase();
         if (incomingText === 'test') {
           const stamp = new Date().toLocaleString('en-US', { timeZone: 'America/Chicago' });
-          const sheetResult = await logToSheet({
+          const sheetResult = await queueSheetWrite({
             ticker:  'TEST',
             signal:  'TEST',
             price:   '0',
@@ -731,6 +796,6 @@ process.on('unhandledRejection', (err) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log('Jarvis Trading Server v1.2 running on port ' + PORT);
+  console.log('Jarvis Trading Server v1.3 running on port ' + PORT);
   console.log('Telegram configured:', !!TELEGRAM_BOT_TOKEN, '| Chat ID:', TELEGRAM_CHAT_ID, '| Apps Script URL:', !!APPS_SCRIPT_URL);
 });
