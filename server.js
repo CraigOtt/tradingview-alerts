@@ -944,6 +944,29 @@ const server = http.createServer((req, res) => {
           return;
         }
 
+        // ── testv2 / testv1 (v1.4) — fire a labeled SAMPLE alert through the real
+        // formatter and routing. Never touches the sheet, never stores a signal,
+        // never goes to follower copies. Works as "testv2" or "/testv2" (the slash
+        // form is the one that reaches the bot from inside a group).
+        const cmd = incomingText.replace(/^\//, '').replace(/@\w+$/, '');
+        if (cmd === 'testv2' || cmd === 'testv1') {
+          const isV2 = cmd === 'testv2';
+          const algoName = isV2 ? 'SP500 V2' : 'SP500 V1';
+          const sample = formatTelegram({
+            ticker: 'ES1!', signal: 'LONG', price: '7350.25', algo: algoName,
+            message: 'POS:1 Q:1 STOP:7300.71 ATR:24.30 MES:3 \u2014 CONFIRMED'
+          });
+          const sampleText = '\uD83E\uDDEA <b>TEST \u2014 NOT A REAL SIGNAL. Nothing logged.</b>\n' + sample;
+          await sendAlert(sampleText, algoName);
+          if (isV2) scheduleV2Repeat(sampleText, algoName);
+          await sendTelegram(
+            '\uD83E\uDDEA ' + cmd + ' sent' + (isV2 ? (TELEGRAM_CHAT_ID_V2 ? ' to the V2 chat' : ' (V2 chat not set \u2014 main chat)') +
+              (V2_REPEAT_MS > 0 ? '; repeat in ' + Math.round(V2_REPEAT_MS / 1000) + 's' : '') : ' silently to the main chat') + '.',
+            update.message.message_id, { chatId: update.message.chat && update.message.chat.id });
+          console.log(cmd + ' run');
+          return;
+        }
+
         const handledPrice = await handlePriceCommand(update);
         if (handledPrice) return;
 
