@@ -238,16 +238,33 @@ function ctTimeStr() {
 // v1.1: time-bounded, and resolves null on failure rather than rejecting.
 // A Telegram outage must not block the webhook response or make a
 // successful sheet write look like a crash.
-function sendTelegram(text, replyToMessageId, opts) {
+// v1.4: a connection-level failure (no response ever started, not a timeout)
+// is retried up to 2 more times. Seen live 12/4/2026: two V2 sends died with an
+// empty "Telegram error:" (Node dual-stack connect failure, empty message) while
+// the very next send worked. A timeout is NOT retried — the message may have
+// been delivered, and a retry would duplicate it.
+async function sendTelegram(text, replyToMessageId, opts) {
+  const delays = [0, 700, 2000];
+  for (let n = 0; n < delays.length; n++) {
+    if (delays[n]) await new Promise(r => setTimeout(r, delays[n]));
+    const r = await sendTelegramAttempt(text, replyToMessageId, opts);
+    if (r.id || !r.retryable) return r.id;
+    console.warn('Telegram connection failure — retry ' + (n + 1) + ' of ' + (delays.length - 1));
+  }
+  return null;
+}
+
+function sendTelegramAttempt(text, replyToMessageId, opts) {
   return new Promise((resolve) => {
     if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
       console.log('Telegram not configured — skipping');
-      resolve(null);
+      resolve({ id: null, retryable: false });
       return;
     }
 
     let settled = false;
-    const done = (val) => { if (!settled) { settled = true; resolve(val); } };
+    let gotResponse = false, timedOut = false;
+    const done = (val, retryable) => { if (!settled) { settled = true; resolve({ id: val, retryable: !!retryable }); } };
 
     const payload = { chat_id: (opts && opts.chatId) || TELEGRAM_CHAT_ID, text: text, parse_mode: 'HTML' };
     if (replyToMessageId) payload.reply_to_message_id = replyToMessageId;
@@ -258,10 +275,12 @@ function sendTelegram(text, replyToMessageId, opts) {
       hostname: 'api.telegram.org',
       path:     '/bot' + TELEGRAM_BOT_TOKEN + '/sendMessage',
       method:   'POST',
+      family:   4,   // v1.4: IPv4 only — avoids dual-stack connect failures
       headers:  { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payloadStr) }
     };
 
     const req = https.request(options, (res) => {
+      gotResponse = true;
       let data = '';
       res.on('data', chunk => data += chunk);
       res.on('end', () => {
@@ -279,11 +298,14 @@ function sendTelegram(text, replyToMessageId, opts) {
     });
 
     req.setTimeout(TELEGRAM_TIMEOUT_MS, () => {
+      timedOut = true;
       req.destroy(new Error('Telegram did not respond in ' + TELEGRAM_TIMEOUT_MS + 'ms'));
     });
     req.on('error', (err) => {
-      console.error('Telegram error:', err.message);
-      done(null);
+      // v1.4: log code + nested causes; AggregateError has an empty .message.
+      const nested = (err && err.errors) ? ' [' + err.errors.map(e => e.code || e.message).join(', ') + ']' : '';
+      console.error('Telegram error:', (err && err.message) || '(no message)', '| code:', (err && err.code) || '-', nested);
+      done(null, !gotResponse && !timedOut);   // retryable only if nothing was ever answered
     });
     req.write(payloadStr);
     req.end();
