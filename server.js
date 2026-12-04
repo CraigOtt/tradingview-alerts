@@ -447,6 +447,17 @@ function tgOptsFor(algo) {
   return {};
 }
 
+// Send an alert to its tier's destination. If the V2 chat refuses it (bot
+// removed, group migrated to a supergroup, wrong ID), resend to the MAIN chat
+// with a warning, so a V2 alert can never silently vanish.
+async function sendAlert(text, algo) {
+  const opts = tgOptsFor(algo);
+  const id = await sendTelegram(text, null, opts);
+  if (id || !opts.chatId) return id;
+  console.error('V2 chat send failed — falling back to main chat. Check TELEGRAM_CHAT_ID_V2.');
+  return sendTelegram('⚠️ <b>V2 CHAT DELIVERY FAILED — sent here instead.</b>\n<i>Check TELEGRAM_CHAT_ID_V2 / that the bot is still in the group.</i>\n\n' + text, null, {});
+}
+
 // V2 repeat ping: same text, tagged, sent V2_REPEAT_MS later. Fire-and-forget;
 // never stored as a signal (reply to the ORIGINAL), never touches the sheet.
 // A server restart inside the window drops the repeat, which is acceptable.
@@ -461,7 +472,7 @@ function scheduleV2Repeat(text, algo) {
   if (alertTier(algo) !== 'loud' || !(V2_REPEAT_MS > 0)) return;
   const tag = '<b>🔁 REPEAT — SAME ALERT AS ' + Math.round(V2_REPEAT_MS / 1000) + 's AGO</b>\n';
   setTimeout(() => {
-    sendTelegram(tag + text, null, tgOptsFor(algo)).catch(() => {});
+    sendAlert(tag + text, algo).catch(() => {});
   }, V2_REPEAT_MS);
 }
 
@@ -810,7 +821,7 @@ const server = http.createServer((req, res) => {
         // and nothing to reply "traded" to).
         if (sigUpper === 'WATCH' || sigUpper === 'WATCH_SHORT' || sigUpper === 'WATCH_LONG') {
           const watchMsg = formatWatch(data);
-          await sendTelegram(watchMsg, null, tgOptsFor(data.algo));
+          await sendAlert(watchMsg, data.algo);
           sendV2Copies(watchMsg, data.algo);
           scheduleV2Repeat(watchMsg, data.algo);
           reply = 'WATCH forwarded — no sheet write by design';
@@ -840,7 +851,7 @@ const server = http.createServer((req, res) => {
           const telegramMsg = formatTelegram(data);   // v1.1: inside the try
 
           const [messageId, sheetReply] = await Promise.all([
-            sendTelegram(telegramMsg, null, tgOptsFor(data.algo)),
+            sendAlert(telegramMsg, data.algo),
             queueSheetWrite({
               ticker:  data.ticker  || '',
               signal:  data.signal  || '',
