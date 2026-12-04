@@ -1,4 +1,37 @@
 // ═══════════════════════════════════════════════════════════
+//  Jarvis Trading Server — v1.4 (December 4, 2026)
+//
+//  v1.4 — ALERT TIERS: SP500 V2 LOUD, SP500 V1 MUTED.
+//
+//    SP500 V2 is the system that gets traded, so its alerts must never be
+//    missed. SP500 V1 is the paper control — still delivered, just quiet.
+//
+//    V2 (loud):  full-width banner lines, the signal in giant bold caps with a
+//                row of colored squares, price/stop/risk up top, and a normal
+//                push notification (sound + vibration). No [PAPER] tag — it is
+//                the traded system — and the footer asks for the fill reply.
+//    V1 (muted): compact italic card, no banner, and sent with Telegram's
+//                disable_notification flag — it lands in the chat and bumps the
+//                unread badge, but makes no sound and no vibration.
+//    Everything else (cattle, corn, beans, CarryTrend, V10): unchanged.
+//
+//    v1.4b — OWN SOUND + REPEAT FOR V2.
+//      TELEGRAM_CHAT_ID_V2 (env, optional): a second chat/group the bot is in.
+//        V2 alerts go there; set a custom notification sound on THAT chat in
+//        the Telegram app and V2 sounds different from everything else.
+//        "traded" replies and price/test commands answer in whichever chat they
+//        were sent from. Unset = V2 stays in the main chat (still loud).
+//      V2_REPEAT_MS (env, default 60000, 0 = off): V2 alerts and heads-ups are
+//        sent a second time, tagged "🔁 REPEAT". Only the first send is stored
+//        for the "traded" reply; the repeat never touches the sheet.
+//
+//    Mechanics: alertTier(algo) -> 'loud' | 'muted' | 'normal'.
+//    sendTelegram() takes an optional 3rd arg { silent: true }. Telegram bots
+//    cannot choose a notification SOUND per message, so for a distinct tone set
+//    a custom sound on this chat in the Telegram app (Notifications > Sound).
+//    Exits (FLAT / STOP) on V2 are loud too — a missed exit is worse than a
+//    missed entry. V2 SKIP rows still go to the sheet only, no ping, as before.
+//
 //  Jarvis Trading Server — v1.3 (September 17, 2026)
 //
 //  v1.3 — FIX #10 (SOURCE): THE FLIP-WRITE-RACE ITSELF.
@@ -127,6 +160,17 @@ const https = require('https');
 // ── Environment variables ─────────────────────
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID   = process.env.TELEGRAM_CHAT_ID;
+// v1.4: optional second chat just for SP500 V2, so it can carry its own
+// notification sound in the Telegram app. Unset = V2 uses the main chat.
+const TELEGRAM_CHAT_ID_V2 = process.env.TELEGRAM_CHAT_ID_V2 || '';
+// v1.4: optional read-only follower copies of V2 alerts (comma-separated chat
+// IDs, e.g. a family member's private chat with the bot). They get the alert
+// once, with the action lines swapped for a "not a recommendation" note.
+// Anything typed in a follower chat is ignored by /telegram (no price, test or
+// traded commands), so followers can never write to the sheet.
+const V2_COPY_CHAT_IDS = (process.env.TELEGRAM_CHAT_ID_V2_COPY || '').split(',').map(x => x.trim()).filter(Boolean);
+// v1.4: V2 alerts are sent a second time this many ms later. 0 = off.
+const V2_REPEAT_MS = process.env.V2_REPEAT_MS !== undefined ? parseInt(process.env.V2_REPEAT_MS, 10) || 0 : 60000;
 const APPS_SCRIPT_URL    = process.env.APPS_SCRIPT_URL;
 
 // ── Timeouts (v1.1) ───────────────────────────
@@ -194,7 +238,7 @@ function ctTimeStr() {
 // v1.1: time-bounded, and resolves null on failure rather than rejecting.
 // A Telegram outage must not block the webhook response or make a
 // successful sheet write look like a crash.
-function sendTelegram(text, replyToMessageId) {
+function sendTelegram(text, replyToMessageId, opts) {
   return new Promise((resolve) => {
     if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
       console.log('Telegram not configured — skipping');
@@ -205,8 +249,9 @@ function sendTelegram(text, replyToMessageId) {
     let settled = false;
     const done = (val) => { if (!settled) { settled = true; resolve(val); } };
 
-    const payload = { chat_id: TELEGRAM_CHAT_ID, text: text, parse_mode: 'HTML' };
+    const payload = { chat_id: (opts && opts.chatId) || TELEGRAM_CHAT_ID, text: text, parse_mode: 'HTML' };
     if (replyToMessageId) payload.reply_to_message_id = replyToMessageId;
+    if (opts && opts.silent) payload.disable_notification = true;   // v1.4: muted tier
     const payloadStr = JSON.stringify(payload);
 
     const options = {
@@ -385,6 +430,93 @@ function parseField(msg, field) {
   return m ? m[1] : null;
 }
 
+// ── Alert tier (v1.4) ─────────────────────────
+// SP500 V2 = traded system -> loud. SP500 V1 = paper control -> muted.
+function alertTier(algo) {
+  const a = (algo || '').toString();
+  if (/SP500\s*V2/i.test(a)) return 'loud';
+  if (/SP500\s*V1/i.test(a)) return 'muted';
+  return 'normal';
+}
+
+// ── Where/how an alert is sent (v1.4) ─────────
+function tgOptsFor(algo) {
+  const tier = alertTier(algo);
+  if (tier === 'muted') return { silent: true };
+  if (tier === 'loud' && TELEGRAM_CHAT_ID_V2) return { chatId: TELEGRAM_CHAT_ID_V2 };
+  return {};
+}
+
+// V2 repeat ping: same text, tagged, sent V2_REPEAT_MS later. Fire-and-forget;
+// never stored as a signal (reply to the ORIGINAL), never touches the sheet.
+// A server restart inside the window drops the repeat, which is acceptable.
+function sendV2Copies(text, algo) {
+  if (alertTier(algo) !== 'loud' || V2_COPY_CHAT_IDS.length === 0) return;
+  const note = '<i>Follow-along copy of a live system signal — information only, not a recommendation to trade.</i>';
+  const body = text.replace(/<b>👉[^\n]*<\/b>/g, note).replace(/\n<i>Heads-up only[^\n]*<\/i>/g, '');
+  V2_COPY_CHAT_IDS.forEach(id => { sendTelegram(body, null, { chatId: id }).catch(() => {}); });
+}
+
+function scheduleV2Repeat(text, algo) {
+  if (alertTier(algo) !== 'loud' || !(V2_REPEAT_MS > 0)) return;
+  const tag = '<b>🔁 REPEAT — SAME ALERT AS ' + Math.round(V2_REPEAT_MS / 1000) + 's AGO</b>\n';
+  setTimeout(() => {
+    sendTelegram(tag + text, null, tgOptsFor(algo)).catch(() => {});
+  }, V2_REPEAT_MS);
+}
+
+// ── LOUD format: SP500 V2 (v1.4) ──────────────
+function formatLoudSP500(data, f) {
+  const sig = f.signal;
+  const isBuy  = (sig === 'LONG' || sig === 'BUY');
+  const isSell = (sig === 'SHORT' || sig === 'SELL');
+  const isStop = (sig === 'STOP');
+  const isFlat = (sig === 'FLAT');
+
+  const bar   = isBuy ? '🟩🟩🟩🟩🟩🟩🟩🟩' : isSell ? '🟥🟥🟥🟥🟥🟥🟥🟥' : isStop ? '🛑🛑🛑🛑🛑🛑🛑🛑' : '⬜⬜⬜⬜⬜⬜⬜⬜';
+  const verb  = isBuy ? '🟢 BUY / LONG' : isSell ? '🔴 SELL / SHORT' : isStop ? '🛑 STOPPED OUT' : isFlat ? '⬜ GO FLAT — EXIT' : sig;
+  const lead  = (isStop || isFlat) ? '🚨 EXIT — SP500 V2 🚨' : '🚨🚨 SP500 V2 — TRADE THIS 🚨🚨';
+
+  let t = bar + '\n';
+  t += '<b>' + lead + '</b>\n';
+  t += bar + '\n\n';
+  t += '<b>' + verb + '</b>   <b>' + f.ticker + '</b>\n';
+  if (f.conviction) t += '📈 <b>' + f.conviction + '</b>\n';
+  if (f.price) t += '💰 Price: <b>' + f.price + '</b>\n';
+
+  if (isBuy) {
+    if (f.stopLevel) {
+      t += '🛑 Stop: <b>' + f.stopLevel + '</b>\n';
+      const diff = parseFloat(f.price) - parseFloat(f.stopLevel);
+      if (!isNaN(diff) && diff > 0) t += '💸 Max risk (1 ES): <b>$' + (diff * getMultiplier(f.ticker)).toFixed(0) + '</b>\n';
+    }
+    if (f.atr) t += '📊 ATR: <b>' + f.atr + '</b>\n';
+    if (f.suggestedMes) t += '📐 Suggested size: <b>' + f.suggestedMes + ' MES</b>\n';
+  }
+  if (f.pos !== null) t += '📦 Position: <b>' + (f.pos > 0 ? '+' : '') + f.pos + ' ct</b>\n';
+  t += '⏰ ' + f.time + ' CT\n';
+  t += '<i>' + f.algo + '</i>\n\n';
+  t += bar + '\n';
+  t += '<b>👉 Reply "traded [your fill price]" to log your fill</b>';
+  return t;
+}
+
+// ── MUTED format: SP500 V1 (v1.4) ─────────────
+function formatMutedSP500(data, f) {
+  const sig = f.signal;
+  let t = '<i>🔇 V1 control · ' + (f.sigEmoji ? f.sigEmoji + ' ' : '') + sig + ' ' + f.ticker;
+  if (f.price) t += ' @ ' + f.price;
+  t += '</i>\n';
+  const bits = [];
+  if ((sig === 'LONG' || sig === 'BUY') && f.stopLevel) bits.push('stop ' + f.stopLevel);
+  if ((sig === 'LONG' || sig === 'BUY') && f.suggestedMes) bits.push(f.suggestedMes + ' MES');
+  if (f.pos !== null) bits.push('pos ' + (f.pos > 0 ? '+' : '') + f.pos);
+  bits.push(f.time + ' CT');
+  t += '<i>' + bits.join(' · ') + '</i>\n';
+  t += '<i>' + f.algo + ' · paper — reply "traded [price]" if logging</i>';
+  return t;
+}
+
 // ── Format Telegram alert message ────────────
 function formatTelegram(data) {
   const time = new Date().toLocaleString('en-US', { timeZone: 'America/Chicago', month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -416,6 +548,13 @@ function formatTelegram(data) {
   else if (signal === 'SHORT' || signal === 'SELL') sigEmoji = '🔴';
   else if (signal === 'FLAT') sigEmoji = '⬜';
   else if (signal === 'STOP') sigEmoji = '🛑';
+
+  // v1.4: tiered SP500 formats. Fields were all parsed above; hand them over.
+  const tier = alertTier(algo);
+  if (tier === 'loud' || tier === 'muted') {
+    const f = { signal, ticker, price, algo, conviction, pos, time, stopLevel, atr, suggestedMes, sigEmoji };
+    return tier === 'loud' ? formatLoudSP500(data, f) : formatMutedSP500(data, f);
+  }
 
   const isV10        = algo.includes('V10');
   const isSP500      = algo.includes('SP500');
@@ -467,6 +606,20 @@ function formatWatch(data) {
   const dir = sig === 'WATCH_LONG' ? '🟢 LONG' : sig === 'WATCH_SHORT' ? '🔴 SHORT' : '👀 WATCH';
   const emoji = marketEmoji(data.ticker);
   const title = (data.algo || 'WATCH') + ' — heads-up';
+  const wtier = alertTier(data.algo);
+  if (wtier === 'loud') {
+    let w = '🟨🟨🟨🟨🟨🟨🟨🟨\n<b>👀🚨 SP500 V2 — HEADS-UP 🚨👀</b>\n🟨🟨🟨🟨🟨🟨🟨🟨\n\n';
+    w += '<b>' + dir + '  ' + (data.ticker || '') + '</b>\n';
+    if (data.price) w += '💰 Close: <b>' + data.price + '</b>\n';
+    if (data.message) w += '📋 ' + data.message + '\n';
+    w += '⏰ ' + wtime + ' CT\n\n';
+    w += '<b>👉 Rest a Market-On-Open order to match the system fill.</b>\n<i>Heads-up only — nothing traded, nothing logged.</i>';
+    return w;
+  }
+  if (wtier === 'muted') {
+    return '<i>🔇 V1 heads-up · ' + dir + ' ' + (data.ticker || '') + (data.price ? ' @ ' + data.price : '') +
+           ' · ' + wtime + ' CT\n' + (data.message ? data.message + '\n' : '') + 'Nothing traded, nothing logged.</i>';
+  }
   let text = emoji + ' <b>' + title + '</b>\n━━━━━━━━━━━━━━━━\n';
   text += dir + '  ' + (data.ticker || '') + '\n';
   if (data.price) text += '💰 Close: <b>' + data.price + '</b>\n';
@@ -491,12 +644,12 @@ async function handleTelegramReply(update) {
   const fillPrice = parseFloat(match[1]);
   const signal    = recentSignals.get(replyToId);
   if (!signal) {
-    await sendTelegram('⚠️ <b>Signal not found</b>\nCould not match reply to a stored signal.\nServer may have restarted since the alert fired.', message.message_id);
+    await sendTelegram('⚠️ <b>Signal not found</b>\nCould not match reply to a stored signal.\nServer may have restarted since the alert fired.', message.message_id, { chatId: message.chat && message.chat.id });
     return;
   }
 
   if ((signal.algo || '').includes('V10')) {
-    await sendTelegram('⚠️ <b>V10 shadow signal — no slippage logging</b>\nThis was a V10 experimental signal. Only reply "traded" to V9 signals.', message.message_id);
+    await sendTelegram('⚠️ <b>V10 shadow signal — no slippage logging</b>\nThis was a V10 experimental signal. Only reply "traded" to V9 signals.', message.message_id, { chatId: message.chat && message.chat.id });
     return;
   }
 
@@ -560,7 +713,7 @@ async function handleTelegramReply(update) {
     }
 
     confirmMsg += '<i>' + signal.algo + '</i>';
-    await sendTelegram(confirmMsg, message.message_id);
+    await sendTelegram(confirmMsg, message.message_id, { chatId: message.chat && message.chat.id });
     console.log('Slippage logged:', signal.ticker, 'signal=' + signal.price, 'fill=' + fillPrice,
                 'slip=$' + slippageDollars.toFixed(2), 'atr=' + signal.atr, 'mes=' + signal.suggestedMes,
                 'sheet=' + (sheetResult || '').toString().slice(0, 80));
@@ -587,7 +740,7 @@ async function handleTelegramReply(update) {
     '<code>' + pasteLine + '</code>\n' +
     '<i>' + signal.algo + '</i>';
 
-  await sendTelegram(failMsg, message.message_id);
+  await sendTelegram(failMsg, message.message_id, { chatId: message.chat && message.chat.id });
   console.error('SLIPPAGE WRITE FAILED —', signal.ticker, signal.signal,
                 'signal=' + signal.price, 'fill=' + fillPrice,
                 'slip=$' + slippageDollars.toFixed(2),
@@ -604,7 +757,7 @@ async function handlePriceCommand(update) {
 
   if (/^prices$/i.test(rawText)) {
     const list = await logToSheet({ action: 'getPrices' });
-    await sendTelegram('💲 <b>Current Prices</b>\n━━━━━━━━━━━━━━━━\n' + (list || '(none)'), message.message_id);
+    await sendTelegram('💲 <b>Current Prices</b>\n━━━━━━━━━━━━━━━━\n' + (list || '(none)'), message.message_id, { chatId: message.chat && message.chat.id });
     console.log('prices command run →', (list || '').toString().slice(0, 120));
     return true;
   }
@@ -613,13 +766,13 @@ async function handlePriceCommand(update) {
   if (priceMatch) {
     const result = await logToSheet({ action: 'updatePrice', ticker: priceMatch[1], price: priceMatch[2] });
     const ok = /^OK/i.test((result || '').toString());
-    await sendTelegram((ok ? '✅ ' : '🚨 ') + result, message.message_id);
+    await sendTelegram((ok ? '✅ ' : '🚨 ') + result, message.message_id, { chatId: message.chat && message.chat.id });
     console.log('price command run —', priceMatch[1], priceMatch[2], '→', (result || '').toString().slice(0, 120));
     return true;
   }
 
   if (/^price(\s|$)/i.test(rawText)) {
-    await sendTelegram('Usage: <code>price TICKER VALUE</code>\nExample: <code>price GFX2026 356.50</code>\nOr text <code>prices</code> to see the full list.', message.message_id);
+    await sendTelegram('Usage: <code>price TICKER VALUE</code>\nExample: <code>price GFX2026 356.50</code>\nOr text <code>prices</code> to see the full list.', message.message_id, { chatId: message.chat && message.chat.id });
     return true;
   }
 
@@ -630,7 +783,7 @@ async function handlePriceCommand(update) {
 const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/') {
     res.writeHead(200);
-    res.end('🌽🫘🐄📈 Jarvis Trading Server v1.3 — Online (verified, queued sheet writes)');
+    res.end('🌽🫘🐄📈 Jarvis Trading Server v1.4 — Online (verified, queued sheet writes, tiered alerts)');
     return;
   }
 
@@ -656,7 +809,10 @@ const server = http.createServer((req, res) => {
         // write by design (nothing was traded, so there is nothing to log
         // and nothing to reply "traded" to).
         if (sigUpper === 'WATCH' || sigUpper === 'WATCH_SHORT' || sigUpper === 'WATCH_LONG') {
-          await sendTelegram(formatWatch(data));
+          const watchMsg = formatWatch(data);
+          await sendTelegram(watchMsg, null, tgOptsFor(data.algo));
+          sendV2Copies(watchMsg, data.algo);
+          scheduleV2Repeat(watchMsg, data.algo);
           reply = 'WATCH forwarded — no sheet write by design';
           console.log('WATCH forwarded:', data.ticker, data.signal, data.algo);
 
@@ -684,7 +840,7 @@ const server = http.createServer((req, res) => {
           const telegramMsg = formatTelegram(data);   // v1.1: inside the try
 
           const [messageId, sheetReply] = await Promise.all([
-            sendTelegram(telegramMsg),
+            sendTelegram(telegramMsg, null, tgOptsFor(data.algo)),
             queueSheetWrite({
               ticker:  data.ticker  || '',
               signal:  data.signal  || '',
@@ -695,6 +851,8 @@ const server = http.createServer((req, res) => {
           ]);
 
           if (messageId && data.ticker && data.price) storeSignal(messageId, data);
+          scheduleV2Repeat(telegramMsg, data.algo);
+          sendV2Copies(telegramMsg, data.algo);
 
           if (sheetWriteOk(sheetReply)) {
             reply = 'OK — logged ' + (data.ticker || '') + ' ' + (data.signal || '');
@@ -742,6 +900,8 @@ const server = http.createServer((req, res) => {
       res.end('OK');
       try {
         const update = JSON.parse(body);
+        const fromChat = update.message && update.message.chat && String(update.message.chat.id);
+        if (fromChat && V2_COPY_CHAT_IDS.indexOf(fromChat) > -1) return;   // v1.4: follower chats are read-only
         console.log('Telegram update:', JSON.stringify(update).slice(0, 300));
 
         // ── TEST command — exercises the full Sheet-write chain on demand ──
@@ -768,7 +928,7 @@ const server = http.createServer((req, res) => {
             (ok
               ? '<i>Now open the log tab — a TEST row should be there. If it is not, the row landed somewhere else (see fix #4, getActiveSheet).</i>'
               : '<i>The write did NOT land. Nothing is being logged right now.</i>');
-          await sendTelegram(report, update.message.message_id);
+          await sendTelegram(report, update.message.message_id, { chatId: update.message.chat && update.message.chat.id });
           console.log('TEST command run — sheet result:', (sheetResult || '').toString().slice(0, 160), '| ok:', ok);
           return;
         }
@@ -796,6 +956,6 @@ process.on('unhandledRejection', (err) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log('Jarvis Trading Server v1.3 running on port ' + PORT);
-  console.log('Telegram configured:', !!TELEGRAM_BOT_TOKEN, '| Chat ID:', TELEGRAM_CHAT_ID, '| Apps Script URL:', !!APPS_SCRIPT_URL);
+  console.log('Jarvis Trading Server v1.4 running on port ' + PORT);
+  console.log('Telegram configured:', !!TELEGRAM_BOT_TOKEN, '| Chat ID:', TELEGRAM_CHAT_ID, '| V2 chat:', TELEGRAM_CHAT_ID_V2 || '(same)', '| V2 repeat ms:', V2_REPEAT_MS, '| Apps Script URL:', !!APPS_SCRIPT_URL);
 });
