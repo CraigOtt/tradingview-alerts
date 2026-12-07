@@ -1,4 +1,19 @@
 // ═══════════════════════════════════════════════════════════
+//  Jarvis Trading Server — v1.5 (December 7, 2026)
+//
+//  v1.5 — V2 WATCH HEADS-UP IS NOW GIANT.
+//    The pre-market SP500 V2 heads-up was the weak link: the fill alert had a
+//    giant colored banner, but the heads-up (the one you act on, the night
+//    before) was a small yellow card. It now matches the fill alert's weight:
+//      - ENTRY heads-up: green banner, "BUY AT TOMORROW'S OPEN" in giant caps
+//      - EXIT  heads-up: orange banner, "SELL / EXIT AT TOMORROW'S OPEN"
+//      - the instruction (rest a Market-On-Open order) is up top, not the footer
+//    Routing is unchanged: V2 -> V2 chat, own sound, 60s repeat, follower copies.
+//    V1 heads-ups stay muted, and the TradingView watch alerts for V1 should
+//    simply not be created (see SP500 Watch v5).
+//    New command: "testv2watch" / "/testv2watch" fires a labeled SAMPLE entry
+//    heads-up and exit heads-up through the real formatter. Sheet untouched.
+//
 //  Jarvis Trading Server — v1.4 (December 4, 2026)
 //
 //  v1.4 — ALERT TIERS: SP500 V2 LOUD, SP500 V1 MUTED.
@@ -641,12 +656,21 @@ function formatWatch(data) {
   const title = (data.algo || 'WATCH') + ' — heads-up';
   const wtier = alertTier(data.algo);
   if (wtier === 'loud') {
-    let w = '🟨🟨🟨🟨🟨🟨🟨🟨\n<b>👀🚨 SP500 V2 — HEADS-UP 🚨👀</b>\n🟨🟨🟨🟨🟨🟨🟨🟨\n\n';
-    w += '<b>' + dir + '  ' + (data.ticker || '') + '</b>\n';
+    const isEntryW = sig === 'WATCH_LONG';
+    const isExitW  = sig === 'WATCH';
+    const wbar = isEntryW ? '🟩🟩🟩🟩🟩🟩🟩🟩' : isExitW ? '🟧🟧🟧🟧🟧🟧🟧🟧' : '🟨🟨🟨🟨🟨🟨🟨🟨';
+    const big  = isEntryW ? "🟢🟢 BUY AT TOMORROW'S OPEN 🟢🟢"
+               : isExitW  ? "🟠🟠 SELL / EXIT AT TOMORROW'S OPEN 🟠🟠"
+               : '👀 WATCH';
+    let w = wbar + '\n<b>🚨🚨 SP500 V2 — HEADS-UP 🚨🚨</b>\n' + wbar + '\n\n';
+    w += '<b>' + big + '</b>\n';
+    w += '<b>' + (data.ticker || '') + '</b>\n\n';
+    w += '<b>👉 REST A MARKET-ON-OPEN ' + (isExitW ? 'SELL' : isEntryW ? 'BUY' : 'ORDER') + ' NOW — before the open.</b>\n\n';
     if (data.price) w += '💰 Close: <b>' + data.price + '</b>\n';
     if (data.message) w += '📋 ' + data.message + '\n';
     w += '⏰ ' + wtime + ' CT\n\n';
-    w += '<b>👉 Rest a Market-On-Open order to match the system fill.</b>\n<i>Heads-up only — nothing traded, nothing logged.</i>';
+    w += wbar + '\n';
+    w += '<i>Heads-up only — nothing traded, nothing logged. Matches the system fill at the next open.</i>';
     return w;
   }
   if (wtier === 'muted') {
@@ -816,7 +840,7 @@ async function handlePriceCommand(update) {
 const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/') {
     res.writeHead(200);
-    res.end('🌽🫘🐄📈 Jarvis Trading Server v1.4 — Online (verified, queued sheet writes, tiered alerts)');
+    res.end('🌽🫘🐄📈 Jarvis Trading Server v1.5 — Online (verified, queued sheet writes, tiered alerts)');
     return;
   }
 
@@ -971,6 +995,18 @@ const server = http.createServer((req, res) => {
         // never goes to follower copies. Works as "testv2" or "/testv2" (the slash
         // form is the one that reaches the bot from inside a group).
         const cmd = incomingText.replace(/^\//, '').replace(/@\w+$/, '');
+        if (cmd === 'testv2watch') {
+          const mk = (sigName, msg) => '\uD83E\uDDEA <b>TEST \u2014 NOT A REAL SIGNAL. Nothing logged.</b>\n' +
+            formatWatch({ ticker: 'ES1!', signal: sigName, price: '7350.25', algo: 'SP500 V2 WATCH', message: msg });
+          const t1 = mk('WATCH_LONG', 'V2 ENTRY confirmed at close 7350.25 - composite filter PASSED - FILLS NEXT OPEN - rest a Market-On-Open BUY.');
+          const t2 = mk('WATCH', 'V2 EXIT confirmed at close 7390.10 - FILLS NEXT OPEN - rest a Market-On-Open SELL to close.');
+          await sendAlert(t1, 'SP500 V2 WATCH');
+          await sendAlert(t2, 'SP500 V2 WATCH');
+          await sendTelegram('\uD83E\uDDEA testv2watch sent (entry + exit samples)' + (TELEGRAM_CHAT_ID_V2 ? ' to the V2 chat.' : ' to the main chat (V2 chat not set).'),
+            update.message.message_id, { chatId: update.message.chat && update.message.chat.id });
+          console.log('testv2watch run');
+          return;
+        }
         if (cmd === 'testv2' || cmd === 'testv1') {
           const isV2 = cmd === 'testv2';
           const algoName = isV2 ? 'SP500 V2' : 'SP500 V1';
@@ -1012,6 +1048,6 @@ process.on('unhandledRejection', (err) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log('Jarvis Trading Server v1.4 running on port ' + PORT);
+  console.log('Jarvis Trading Server v1.5 running on port ' + PORT);
   console.log('Telegram configured:', !!TELEGRAM_BOT_TOKEN, '| Chat ID:', TELEGRAM_CHAT_ID, '| V2 chat:', TELEGRAM_CHAT_ID_V2 || '(same)', '| V2 repeat ms:', V2_REPEAT_MS, '| Apps Script URL:', !!APPS_SCRIPT_URL);
 });
